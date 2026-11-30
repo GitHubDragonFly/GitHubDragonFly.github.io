@@ -1,0 +1,1128 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta http-equiv="encoding" content="utf-8" charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="description" content="SPLAT (3D Gaussian Splatting) WebGPU Viewer, supporting PLY, KSPLAT, SPLAT and SPZ formats">
+    <link rel="stylesheet" href="../static/css/desktop-viewers.css">
+    <link rel="shortcut icon" href="../../images/favicon.ico" type="image/x-icon"/>
+
+    <script>
+      // Resource Loading Failures (404 or similar)
+      window.addEventListener( 'error', function ( event ) {
+        // We check if the target has a 'src' or 'href' to identify it as a resource
+        if (event.target.src || event.target.href) {
+          console.error( 'RESOURCE ERROR: ', {
+            element: event.target.tagName,
+            url: event.target.src || event.target.href,
+            html: event.target.outerHTML
+          });
+
+          // If the failed resource is jQuery, show the alert immediately
+          if ((event.target.src || '').includes('jquery')) {
+            alert('jQuery failed to load. Limited functionality. Check your internet connection!');
+          }
+
+          if (init_running || render_requested) handle_error( 'RESOURCE ERROR' );
+        }
+      }, true); // The 'true' here is vital; it enables the "capturing" phase
+
+      // Standard JavaScript Runtime Errors
+      window.onerror = function ( message, source, lineno, colno, error ) {
+        console.log( 'RUNTIME ERROR CAUGHT' );
+
+        console.log({
+          message: message, // Error message
+          file: source,     // The script file where it happened
+          line: lineno,     // Line number
+          column: colno,    // Column number
+          errorObj: error   // The actual Error object (includes stack trace)
+        });
+
+        if (init_running || render_requested) handle_error( 'RUNTIME ERROR' );
+
+        // Returning 'true' prevents the error from showing up in the browser console
+        return false; 
+      };
+
+      // Unhandled Promise Rejections (Async Errors)
+      window.addEventListener( 'unhandledrejection', function ( event ) {
+        console.warn( 'UNHANDLED PROMISE: ', event.reason );
+
+        // event.promise is the promise that failed
+        // event.reason is usually the error object or message
+
+        if (init_running || render_requested) handle_error( 'UNHANDLED PROMISE' );
+      });
+    </script>
+
+    <script async src="https://cdn.jsdelivr.net/npm/es-module-shims@2.8.0/dist/es-module-shims.min.js"></script>
+
+    <script type="importmap">
+      {
+        "imports": {
+          "three": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.webgpu.js",
+          "three/webgpu": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.webgpu.js",
+          "three/tsl": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.tsl.js",
+          "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.187.0/examples/jsm/",
+          "three/examples/jsm/": "https://cdn.jsdelivr.net/npm/three@0.187.0/examples/jsm/"
+        }
+      }
+    </script>
+
+    <script src="https://cdn.jsdelivr.net/npm/jquery@4.1.0/dist/jquery.min.js" defer></script>
+
+    <script>
+      let loader, ksplat_loader, splat_loader, spz_loader, ply_loader;
+      let gSplatMesh, splats, isSPZ, isKSplat, manager, texture_loader, tex;
+      let THREE, controls, renderer, scene, camera, render_requested;
+      let mouse_down, mouse_wheel, events_initialized, isMobile, isNewiPad;
+      let gui, gui_set = false, guiExposure, right_gui, params, toneMappingOptions;
+      let ww = window.innerWidth, wh = window.innerHeight, slider_height = 0;
+      let bounding_box, filename = '', gif_export, bgnd_linear_gradient;
+      let selected_local_file, selected_url_file = '', reset_rotation, equi_enabled;
+      let first_run = false, fr_count = 0, count = 0, init_running = false;
+      let url_displayed = false, url_loading = false, menu_location_bottom = false;
+      let splat_geo = null, sh_backup = {}, sh_folder = null, sh_controllers = {}, rendererScale;
+
+      const pw = "<span style='color:red'>" + "Please Wait" + "</span>";
+    </script>
+
+    <script type="module">
+      import * as threejs from 'three/webgpu';
+      import { GUI } from 'three/addons/libs/lil-gui.module.min.js';
+      import { SPZLoader } from 'three/addons/loaders/SPZLoader.min.js';
+      import { SPLATLoader } from 'three/addons/loaders/SPLATLoader.min.js';
+      import { KSPLATLoader } from 'three/addons/loaders/KSPLATLoader.min.js';
+      import { GaussianSplat } from 'three/addons/objects/GaussianSplat.min.js';
+      import { GaussianSplatPLYLoader } from 'three/addons/loaders/GaussianSplatPLYLoader.min.js';
+
+      THREE = threejs;
+
+      THREE.ColorManagement.workingColorSpace = THREE.SRGBColorSpace;
+
+      manager = new THREE.LoadingManager();
+      manager.onLoad = function() { mouse_wheel = true; }
+
+      texture_loader = new THREE.TextureLoader( manager );
+
+      right_gui = new GUI( { autoPlace: false, title: 'Splat Controls', container: document.getElementById('right_gui_position') } );
+      gui = new GUI( { autoPlace: false, title: 'Equi Controls', container: document.getElementById('gui_position') } );
+      set_gui_position();
+
+      gSplatMesh = GaussianSplat;
+      spz_loader = new SPZLoader( manager );
+      splat_loader = new SPLATLoader( manager );
+      ksplat_loader = new KSPLATLoader( manager );
+      ply_loader = new GaussianSplatPLYLoader( manager );
+    </script>
+
+    <!-- Using three.js library: https://github.com/mrdoob/three.js -->
+    <!-- Using jQuery: https://github.com/jquery/jquery -->
+
+    <!-- mouse_wheel variable is used throughout as a trigger for rendering -->
+
+    <title>SPLAT WebGPU (r187)</title>
+  </head>
+  <body onload="reset_all(); document_ready(); disabled_changed();" onresize="resize();">
+    <div id="fixed_menu" class="fixed-menu">
+      <div class="fm">
+        <button title="URL of the remote splat" id="btn_url" onclick="show_url();" style="background-color: transparent; min-width: 34px;">URL</button>
+        <input type="file" title="Browse Local Files" id="file_input" onchange="init();" />
+        <button title="Reset" id="reset" onclick="reset_only();" style="background-color: transparent; color: maroon; min-width: 34px;" disabled>RST</button>
+        <button title="Toggle Full Screen" id="btn_full_screen" onclick="full_screen();" style="background-color: transparent; min-width: 24px;"><p class="full_screen"></p></button>
+        <button title="Switch Menu Location" id="btn_menu_location" onclick="change_menu_location();" style="background-color: transparent; min-width: 16px;">&#x2193</button>
+      </div>
+      <div class="fm" id="url" style="display: none;">
+        <label for="url_entry" title="Remote URL"></label>
+        <input type="text" id="url_entry" placeholder="Type or paste URL here..." style="width: calc(75% - 12px);" />
+        <button title="Load" id="btn_load" onclick="load_url_file();" style="min-width: 8.5%;">Load</button>
+        <button title="Clear" id="btn_clear" onclick="clear_url();" style="min-width: 8.5%;">Clear</button>
+      </div>
+      <div class="fm">
+        <button title="Toggle Equirectangular Background" id="btn_equi" onclick="set_equi();" style="background-color: transparent; color: blue; min-width: 25px;" disabled>Eq</button>
+        <button title="Toggle Gradient Color Background" id="btn_bgnd_linear_gradient" onclick="set_bgnd_linear_gradient();" style="background-color: transparent; color: blue;" disabled>G</button>
+        <select title="Quick XYZ Rotation" id="quick_rotation" disabled>
+          <option title="Quick XYZ Rotation" value="" selected disabled>Rotate</option>
+          <option title="Rotate 180x" value="180x" onclick="quick_x_rotation( '1' );">180x</option>
+          <option title="Rotate 90x" value="90x" onclick="quick_x_rotation( '0.5' );">90x</option>
+          <option title="Rotate -90x" value="-90x" onclick="quick_x_rotation( '-0.5' );">-90x</option>
+          <option title="Rotate 180y" value="180y" onclick="quick_y_rotation( '1' );">180y</option>
+          <option title="Rotate 90y" value="90y" onclick="quick_y_rotation( '0.5' );">90y</option>
+          <option title="Rotate -90y" value="-90y" onclick="quick_y_rotation( '-0.5' );">-90y</option>
+          <option title="Rotate 180z" value="180z" onclick="quick_z_rotation( '1' );">180z</option>
+          <option title="Rotate 90z" value="90z" onclick="quick_z_rotation( '0.5' );">90z</option>
+          <option title="Rotate -90z" value="-90z" onclick="quick_z_rotation( '-0.5' );">-90z</option>
+        </select>
+        <select title="Scale" id="model_scale" disabled>
+          <option title="Model Scale" value="model_scale" selected disabled>Scale</option>
+          <option title="Scale 0.05x" value="0.05x" onclick="set_model_scale( '0.05x' );">0.05x</option>
+          <option title="Scale 0.1x" value="0.1x" onclick="set_model_scale( '0.1x' );">0.1x</option>
+          <option title="Scale 0.2x" value="0.2x" onclick="set_model_scale( '0.2x' );">0.2x</option>
+          <option title="Scale 0.5x" value="0.5x" onclick="set_model_scale( '0.5x' );">0.5x</option>
+          <option title="Scale 2x" value="2x" onclick="set_model_scale( '2x' );">2x</option>
+          <option title="Scale 5x" value="5x" onclick="set_model_scale( '5x' );">5x</option>
+          <option title="Scale 10x" value="10x" onclick="set_model_scale( '10x' );">10x</option>
+          <option title="Scale 20x" value="20x" onclick="set_model_scale( '20x' );">20x</option>
+        </select>
+      </div>
+      <div class="fm" id="div_message" style="width: 99%; margin: 2px 0 2px 1px; color: maroon;">
+        Use inputs above to load 3D model
+      </div>
+    </div>
+    <div id="gui_position"></div>
+    <div id="right_gui_position"></div>
+
+    <div id="div_spinner" class="spinner"></div>
+    <div id="div_error" class="error_msg">E R R O R !</div>
+    <div id="div_loading" class="loading_msg">SPLAT Viewer</div>
+    <div id="div_gif_rectangle" class="gif_rectangle"></div>
+
+    <script>
+      function return_false() { return false; }
+
+      function set_gui_position() {
+        if (!menu_location_bottom) {
+          let fixed_menu_bottom = ( parseInt( $('#fixed_menu').outerHeight( true ) ) + 2 ).toString() + 'px';
+          document.getElementById('right_gui_position').style.marginTop = fixed_menu_bottom;
+          document.getElementById('gui_position').style.marginTop = fixed_menu_bottom;
+        } else {
+          document.getElementById('right_gui_position').style.marginTop = '2px';
+          document.getElementById('gui_position').style.marginTop = '2px';
+        }
+
+        mouse_wheel = true;
+      }
+
+      function show_url() {
+        if (url_displayed) {
+          document.getElementById('url').style.display = 'none';
+          document.getElementById('btn_url').style.backgroundColor = 'transparent';
+          url_displayed = false;
+        } else {
+          document.getElementById('url').style.display = 'block';
+          document.getElementById('btn_url').style.backgroundColor = 'lightgreen';
+          url_displayed = true;
+        }
+
+        set_gui_position();
+
+        mouse_wheel = true;
+      }
+
+      function load_url_file() {
+        let url = document.getElementById('url_entry').value.trim();
+        if (url !== '') { selected_url_file = url; url_loading = true; init(); }
+      }
+
+      function clear_url() { document.getElementById('url_entry').value = ''; }
+
+      function initialize_event_listeners() {
+        const arrow_keys = [ 'ArrowUp', 'ArrowDown', 'ArrowRight', 'ArrowLeft' ];
+        const activeKeys = new Set();
+
+        window.addEventListener( 'pointerdown', ( event ) => { mouse_down = true; count = 0; }, false);
+        window.addEventListener( 'pointerup', ( event ) => { mouse_down = false; }, false);
+        window.addEventListener( 'pointercancel', ( event ) => { mouse_down = false; mouse_wheel = false; }, false);
+        window.addEventListener( 'wheel', ( event ) => { mouse_wheel = true; count = 0; }, false);
+        window.addEventListener( 'keydown', ( event ) => {
+          if (arrow_keys.some( k => k === event.key ) || event.ctrlKey || event.metaKey || event.shiftKey) {
+            if (controls) controls.listenToKeyEvents( window );
+            activeKeys.add( event.key ); // Track this key
+            mouse_wheel = true;
+          }
+        }, false);
+        window.addEventListener( 'keyup', ( event ) => {
+          activeKeys.delete( event.key ); // Remove this key
+
+          if (controls && activeKeys.size === 0) {
+            controls.stopListenToKeyEvents();
+            mouse_wheel = false;
+          }
+        }, false);
+      }
+
+      function resize() {
+        if (document.fullscreenElement || document.mozFullScreenElement ||
+          document.msFullscreenElement || document.webkitFullscreenElement) {
+
+          document.getElementById('btn_full_screen').style.backgroundColor = '#FFFF00';
+        } else {
+          document.getElementById('btn_full_screen').style.backgroundColor = 'transparent';
+        }
+
+        if (scene !== undefined) {
+          mouse_wheel = true;
+
+          ww = window.innerWidth;
+          wh = window.innerHeight;
+
+          renderer.setSize( ww, wh );
+
+          camera.aspect = ww / wh;
+          camera.updateProjectionMatrix();
+
+          set_gui_position();
+
+          mouse_wheel = true;
+        }
+      }
+
+      function full_screen() {
+        if (document.fullscreenEnabled) {
+          document.fullscreenElement ? document.exitFullscreen() : document.body.requestFullscreen();
+        } else if (document.mozFullScreenEnabled) {
+          document.mozFullScreenElement ? document.mozCancelFullScreen() : document.body.mozRequestFullScreen();
+        } else if (document.msFullscreenEnabled) {
+          document.msFullscreenElement ? document.msExitFullscreen() : document.body.msRequestFullscreen();
+        } else if (document.webkitFullscreenEnabled) {
+          document.webkitFullscreenElement ? document.webkitExitFullscreen() : document.body.webkitRequestFullscreen();
+        }
+      }
+
+      function change_menu_location() {
+        if (menu_location_bottom) {
+          menu_location_bottom = false;
+          document.getElementById('fixed_menu').style.top = 0;
+          document.getElementById('fixed_menu').style.bottom = '';
+          document.getElementById('btn_menu_location').innerHTML = '&#x2193';
+          document.getElementById('btn_menu_location').style.backgroundColor = 'transparent';
+        } else {
+          menu_location_bottom = true;
+          document.getElementById('fixed_menu').style.top = '';
+          document.getElementById('fixed_menu').style.bottom = 0;
+          document.getElementById('btn_menu_location').innerHTML = '&#x2191';
+          document.getElementById('btn_menu_location').style.backgroundColor = '#FFFF00';
+        }
+
+        set_gui_position();
+
+        mouse_wheel = true;
+      }
+    </script>
+
+    <script>
+      function reset_scene_params() {
+        if (scene) {
+          if (scene.environment) {
+            scene.environment.dispose();
+            scene.environment = null;
+          }
+
+          if (scene.background) {
+            scene.background.dispose();
+            scene.background = null;
+          }
+
+          if (bgnd_linear_gradient) {
+            bgnd_linear_gradient = false;
+            document.getElementById('btn_bgnd_linear_gradient').style.backgroundColor = 'transparent';
+          }
+
+          mouse_wheel = true;
+        }
+      }
+
+      async function set_bgnd_linear_gradient() {
+        let lg = bgnd_linear_gradient;
+
+        await reset_scene_params();
+
+        if (!lg) {
+          bgnd_linear_gradient = true;
+
+          let canvas = document.createElement('canvas');
+          canvas.width = ww;
+          canvas.height = wh;
+
+          let context = canvas.getContext( '2d', { willReadFrequently: true } );
+
+          let gradient = context.createLinearGradient( 0, 0, 0, wh );
+          let gradient_colors = [
+            [ 0.9, 0.8, 0.7, 0.6, 0.5, 0.4, 0.3, 0.2, 0.15 ],
+            [ '#151525', '#252535', '#353545', '#454555', '#656575', '#787888', '#8A8A9A', '#9A9AAA', '#A5A5B5' ]
+          ];
+
+          let i = gradient_colors[ 0 ].length;
+          while( i-- ) { gradient.addColorStop( gradient_colors[ 0 ][ i ], gradient_colors[ 1 ][ i ] ); }
+
+          context.fillStyle = gradient;
+          context.fillRect( 0, 0, ww, wh );
+
+          let lg_texture = new THREE.CanvasTexture( canvas );
+          lg_texture.mapping = THREE.EquirectangularReflectionMapping;
+          lg_texture.needsUpdate = true;
+
+          scene.background = lg_texture;
+
+          lg_texture.dispose();
+
+          document.getElementById('btn_bgnd_linear_gradient').style.backgroundColor = 'lightgreen';
+        }
+
+        mouse_wheel = true;
+      }
+
+      function updateGUI() {
+        if ( guiExposure !== null ) {
+          guiExposure.destroy();
+          guiExposure = null;
+        }
+
+        if ( params.toneMapping !== 'None' ) {
+          guiExposure = gui.add( params, 'exposure', 0, 5 )
+          .onChange( function ( value ) {
+            renderer.toneMappingExposure = value;
+            mouse_wheel = true;
+          });
+        }
+      }
+
+      async function set_equi() {
+        await reset_scene_params();
+
+        if (!equi_enabled) {
+          if (!gui_set) {
+            gui.add( params, 'toneMapping', Object.keys( toneMappingOptions ) )
+            .onChange( function () {
+              updateGUI();
+              renderer.toneMapping = toneMappingOptions[ params.toneMapping ];
+              mouse_wheel = true;
+            });
+
+            gui.add( params, 'backBlurriness', 0, 1 )
+            .onChange( function ( value ) {
+              scene.backgroundBlurriness = value;
+              mouse_wheel = true;
+            });
+
+            gui.add( params, 'backIntensity', 0, 5 )
+            .onChange( function ( value ) {
+              scene.backgroundIntensity = value;
+              mouse_wheel = true;
+            });
+
+            updateGUI();
+            gui.open();
+            gui_set = true;
+          }
+
+          document.getElementById('gui_position').style.display = 'block';
+          set_gui_position();
+
+          document.getElementById('btn_bgnd_linear_gradient').disabled = true;
+
+          scene.background = tex;
+
+          scene.backgroundBlurriness = params.backBlurriness;
+          scene.backgroundIntensity = params.backIntensity;
+
+          equi_enabled = true;
+          document.getElementById('btn_equi').style.backgroundColor = 'lightgreen';
+        } else {
+          gui_reset();
+
+          document.getElementById('btn_bgnd_linear_gradient').disabled = false;
+
+          equi_enabled = false;
+          document.getElementById('btn_equi').style.backgroundColor = 'transparent';
+        }
+
+        equi_changed();
+
+        mouse_wheel = true;
+      }
+
+      function gui_reset() {
+        scene.backgroundBlurriness = 0.0;
+        scene.backgroundIntensity = 0.5;
+
+        params.toneMapping = 'Neutral';
+        renderer.toneMapping = THREE.NeutralToneMapping;
+        renderer.toneMappingExposure = 1.1;
+        params.backBlurriness = 0.0;
+        params.backIntensity = 0.5;
+        params.exposure = 0.9;
+
+        if (guiExposure) { guiExposure.destroy(); guiExposure = null; }
+
+        gui.reset();
+
+        document.getElementById('gui_position').style.display = 'none';
+
+        mouse_wheel = true;
+      }
+
+      function frame_camera() {
+        bounding_box.setFromObject( splats );
+        const center = bounding_box.getCenter( new THREE.Vector3() );
+        const size = bounding_box.getSize( new THREE.Vector3() );
+
+        camera.position.copy( center.clone().add( new THREE.Vector3( 0, 0, size.length() ) ) );
+        camera.lookAt( center );
+
+        // Center root
+        splats.position.sub( center );
+
+        // Frame camera to root
+        const maxDim = Math.max( size.x, size.y, size.z );
+        const fov = THREE.MathUtils.degToRad( camera.fov );
+        const dist = (maxDim < 0.05 ? 0.05 : maxDim) + maxDim / ( 2 * Math.tan( fov / 2.0 ) );
+        camera.position.set( 0, 0, dist );
+        camera.lookAt( 0, 0, 0 );
+        camera.updateProjectionMatrix();
+
+        resize();
+      }
+
+      function set_model_scale( scale ) {
+        document.getElementById('model_scale').selectedIndex = 0;
+
+        const scalar_scale = parseFloat( scale.slice( 0, -1 ) );
+
+        splats.scale.multiplyScalar( scalar_scale );
+
+        mouse_wheel = true;
+      }
+
+      function quick_x_rotation( angle ) {
+        document.getElementById('quick_rotation').selectedIndex = 0;
+
+        splats.rotateX( Math.PI * parseFloat( angle ) );
+
+        mouse_wheel = true;
+      }
+
+      function quick_y_rotation( angle ) {
+        document.getElementById('quick_rotation').selectedIndex = 0;
+
+        splats.rotateY( Math.PI * parseFloat( angle ) );
+
+        mouse_wheel = true;
+      }
+
+      function quick_z_rotation( angle ) {
+        document.getElementById('quick_rotation').selectedIndex = 0;
+
+        splats.rotateZ( Math.PI * parseFloat( angle ) );
+
+        mouse_wheel = true;
+      }
+
+      async function init() {
+        if (!url_loading && document.getElementById('file_input').files.length === 0) return;
+
+        document.getElementById('btn_load').disabled = true;
+        document.getElementById('file_input').disabled = true;
+
+        document.getElementById('div_message').innerHTML = 'Loading ... ' + pw;
+        document.getElementById('div_message').style.display = '';
+
+        if (scene) {
+          if (splats) await scene_cleanup();
+          reset_all( true );
+        }
+
+        init_running = true;
+
+        enable_disable( true );
+
+        if (params === undefined) {
+          params = {
+            toneMapping: 'Neutral',
+            backBlurriness: 0.0,
+            backIntensity: 0.5,
+            exposure: 0.9,
+            renderScale: 'Native',
+            sphericalHarmonics1: true,
+            sphericalHarmonics2: true,
+            sphericalHarmonics3: true
+          };
+        }
+
+        if (toneMappingOptions === undefined) {
+          toneMappingOptions = {
+            None: THREE.NoToneMapping,
+            AgX: THREE.AgXToneMapping,
+            Cineon: THREE.CineonToneMapping,
+            Linear: THREE.LinearToneMapping,
+            Neutral: THREE.NeutralToneMapping,
+            Reinhard: THREE.ReinhardToneMapping,
+            ACESFilmic: THREE.ACESFilmicToneMapping
+          };
+        }
+
+        loader = null;
+        splats = null;
+        selected_local_file = null;
+        mouse_down = false;
+        mouse_wheel = true;
+        guiExposure = null;
+        bgnd_linear_gradient = false;
+        render_requested = false;
+        equi_enabled = false;
+        gif_export = false;
+        bounding_box = new THREE.Box3();
+
+        console.time( 'Loading Time' );
+
+        document.body.style.backgroundImage = 'none';
+        document.getElementById('div_spinner').style.display = 'none';
+        document.getElementById('div_error').style.display = 'none';
+        document.getElementById('div_loading').style.display = 'block';
+        document.getElementById('div_loading').innerHTML = 'Load & Visualize';
+
+        if (!url_loading) {
+          // Loaded splat file
+          let fi = document.getElementById('file_input');
+          let fn_uc = fi.files[ 0 ].name.toUpperCase();
+
+          if (fn_uc.endsWith('.KSPLAT')) {
+            selected_local_file = fi.files[ 0 ];
+            loader = ksplat_loader;
+          } else if (fn_uc.endsWith('.SPLAT')) {
+            selected_local_file = fi.files[ 0 ];
+            loader = splat_loader;
+          } else if (fn_uc.endsWith('.SPZ')) {
+            selected_local_file = fi.files[ 0 ];
+            loader = spz_loader;
+          } else if (fn_uc.endsWith('.PLY')) {
+            selected_local_file = fi.files[ 0 ];
+            loader = ply_loader;
+          }
+
+          if (selected_local_file === null) {
+            handle_error( 'No valid SPLAT file selected!' );
+            return;
+          }
+
+          selected_url_file = '';
+        } else {
+          // Reset the file input
+          document.getElementById('file_input').value = '';
+          url_loading = false;
+        }
+
+        if (renderer === undefined) {
+          try {
+            renderer = new THREE.WebGPURenderer();
+            await renderer.init();
+          } catch ( error ) {
+            handle_error( error );
+            return;
+          }
+
+          renderer.setPixelRatio( window.devicePixelRatio );
+          renderer.setSize( ww, wh );
+
+          document.body.appendChild( renderer.domElement );
+        }
+
+        if (scene === undefined) {
+          scene = new THREE.Scene();
+          scene.backgroundRotation = new THREE.Euler( 0, Math.PI / 2.0, 0, 'XYZ' );
+          scene.environmentRotation = new THREE.Euler( 0, Math.PI / 2.0, 0, 'XYZ' );
+        }
+
+        if (!events_initialized) { initialize_event_listeners(); events_initialized = true; }
+
+        if (camera === undefined) {
+          camera = new THREE.PerspectiveCamera( 50, ww / wh, 0.05, 100 );
+          camera.position.set( 0, 0, 5 );
+          scene.add( camera );
+        }
+
+        if (controls === undefined) {
+          const { OrbitControls } = await import( 'three/addons/controls/OrbitControls.min.js' );
+
+          controls = new OrbitControls( camera, renderer.domElement );
+          controls.enableZoom = true;
+          controls.zoomToCursor = true;
+          controls.zoomSpeed = 0.4;
+          controls.rotateSpeed = 0.4;
+          controls.keyPanSpeed = 0.4; 
+          controls.panSpeed = 0.4;
+          controls.minDistance = 0.4;
+          controls.maxDistance = Infinity;
+          //controls.enableDamping = true;
+          //controls.dampingFactor = 0.3;
+          //controls.enableKeys = false;
+          //controls.maxPolarAngle = 2.2;
+          //controls.minPolarAngle = 1.1;
+        }
+
+        (selected_local_file !== null) ? loadFile() : loadURLFile();
+
+        // Load equirectangular texture
+        if (tex === undefined) {
+          // Regardless of its name, this is actually 2048 x 1024 image
+          let url = 'https://raw.githubusercontent.com/GitHubDragonFly/three.js/dev/examples/textures/planets/earth_day_4096.jpg';
+
+          texture_loader.load( url, async function( texture ) {
+            tex = texture;
+
+            tex.mapping = THREE.EquirectangularReflectionMapping;
+            tex.needsUpdate = true;
+
+            texture.dispose();
+          });
+        }
+      }
+
+      async function loadFile() {
+        await loader.loadAsync( URL.createObjectURL( selected_local_file ),
+        function( xhr ) {
+          if ( xhr.lengthComputable ) {
+            const pct = Math.round( ( xhr.loaded / xhr.total ) * 100 );
+            document.getElementById('div_message').innerHTML = 'Loading ... ' + pct + '%';
+          }
+        },
+        function( error ) {
+          URL.revokeObjectURL( selected_local_file );
+          handle_error( error );
+        }).then( splat_geometry => {
+          URL.revokeObjectURL( selected_local_file );
+
+          setup_splat_sh( splat_geometry );
+          splats = new gSplatMesh( splat_geometry, { autoSort: true } );
+          scene.add( splats );
+
+          finish_loading();
+        });
+      }
+
+      async function loadURLFile() {
+        if (selected_url_file !== '') {
+          if (selected_url_file.startsWith('https://www.dropbox.com') === true) {
+            selected_url_file = selected_url_file.replace('www.dropbox.com', 'dl.dropbox.com');
+          } else if (selected_url_file.startsWith('https://github.com') === true) {
+            selected_url_file = ( selected_url_file.replace('github.com', 'raw.githubusercontent.com') ).replace('blob/', '');
+          }
+
+          let fn_uc = selected_url_file.toUpperCase();
+
+          if (fn_uc.endsWith('.KSPLAT')) {
+            loader = ksplat_loader;
+            isKSplat = true;
+          } else if (fn_uc.endsWith('.SPLAT')) {
+            loader = splat_loader;
+          } else if (fn_uc.endsWith('.SPZ')) {
+            loader = spz_loader;
+            isSPZ = true;
+          } else if (fn_uc.endsWith('.PLY')) {
+            loader = ply_loader;
+          }
+
+          if (!loader) {
+            handle_error( 'Invalid URL!' );
+            return;
+          }
+
+          await loader.loadAsync( selected_url_file,
+          function( xhr ) {
+            if ( xhr.lengthComputable ) {
+              const pct = Math.round( ( xhr.loaded / xhr.total ) * 100 );
+              document.getElementById('div_message').innerHTML = 'Loading ... ' + pct + '%';
+            }
+          },
+          function( error ) {
+            handle_error( error );
+          }).then( splat_geometry => {
+            setup_splat_sh( splat_geometry );
+            splats = new gSplatMesh( splat_geometry, { autoSort: true } );
+            scene.add( splats );
+
+            finish_loading();
+          });
+        }
+      }
+
+      async function finish_loading() {
+        await frame_camera();
+
+        console.timeEnd( 'Loading Time' );
+
+        init_running = false;
+
+        document.getElementById('btn_load').disabled = false;
+        document.getElementById('file_input').disabled = false;
+
+        document.getElementById('div_message').innerHTML = '';
+        document.getElementById('div_message').style.display = 'none';
+
+        document.getElementById('div_loading').style.display = 'none';
+
+        document.body.style.backgroundImage = 'none';
+
+        enable_disable( false );
+
+        set_gui_position();
+
+        render_requested = true;
+        mouse_wheel = true;
+        first_run = true;
+        fr_count = 0;
+        render();
+
+        if (!isMobile) await new Promise( resolve => setTimeout( log_info, 3000 ) );
+      }
+
+      function log_info() {
+        console.log( 'Memory: ', renderer.info.memory );
+        console.log( 'Render: ', renderer.info.render );
+      }
+
+      const shKeys = [ 'sphericalHarmonics1', 'sphericalHarmonics2', 'sphericalHarmonics3' ];
+      const scaleOptions = { '0.5x (Fast)': 0.5, '0.75x': 0.75, 'Native': window.devicePixelRatio };
+
+      function setup_splat_sh( geometry ) {
+        splat_geo = geometry;
+        sh_backup = {};
+        sh_controllers = {};
+
+        if (rendererScale === undefined) {
+          rendererScale = right_gui.add( params, 'renderScale', scaleOptions )
+          .name( 'Renderer Scale' )
+          .onChange( ( value ) => {
+            renderer.setPixelRatio( value );
+            renderer.setSize( ww, wh );
+            mouse_wheel = true;
+          });
+        }
+
+        Object.keys( splat_geo.attributes ).forEach( ( name ) => {
+          const match = name.match( /sphericalHarmonics([123])$/i );
+
+          if (match) {
+            sh_backup[ 'sphericalHarmonics' + match[ 1 ] ] = {
+              name: name,
+              attr: splat_geo.getAttribute( name )
+            };
+          }
+        });
+
+        // Reset checkboxes to checked on every new file load
+        params.sphericalHarmonics1 = true;
+        params.sphericalHarmonics2 = true;
+        params.sphericalHarmonics3 = true;
+
+        // Build or refresh the SH folder in lil-gui
+        if (sh_folder) {
+          sh_folder.destroy();
+          sh_folder = null;
+        }
+
+        // Only show SH controls if the loaded model actually contains SH bands
+        if ( Object.keys( sh_backup ).length > 0 ) {
+          sh_folder = right_gui.addFolder( 'Spherical Harmonics' );
+
+          shKeys.forEach( ( key, idx ) => {
+            if (sh_backup[ key ]) {
+              sh_controllers[ key ] = sh_folder.add( params, key )
+              .name( 'SH Band ' + ( idx + 1 ) )
+              .onChange( ( checked ) => {
+                if (!checked) {
+                  // Removing a lower band must also remove higher bands
+                  if ( idx <= 0 ) params.sphericalHarmonics2 = false;
+                  if ( idx <= 1 ) params.sphericalHarmonics3 = false;
+                } else {
+                  // Enabling a higher band must also enable lower bands
+                  if ( idx >= 1 && sh_backup.sphericalHarmonics1 ) params.sphericalHarmonics1 = true;
+                  if ( idx >= 2 && sh_backup.sphericalHarmonics2 ) params.sphericalHarmonics2 = true;
+                }
+
+                // Sync checkbox visuals in lil-gui
+                Object.values( sh_controllers ).forEach( ( ctrl ) => ctrl.updateDisplay() );
+
+                rebuild_splats_with_sh();
+              });
+            }
+          });
+
+          sh_folder.open();
+        }
+
+        document.getElementById('right_gui_position').style.display = 'block';
+      }
+
+      function rebuild_splats_with_sh() {
+        if ( !splat_geo || !splats ) return;
+
+        // Preserve current transform (centering, user rotations, and scale)
+        const pos = splats.position.clone();
+        const rot = splats.rotation.clone();
+        const scl = splats.scale.clone();
+
+        scene.remove( splats );
+        if ( splats.material ) splats.material.dispose();
+        if ( splats.dispose ) splats.dispose();
+
+        // Attach or detach SH attributes based on checkbox state
+        shKeys.forEach( ( key ) => {
+          const entry = sh_backup[ key ];
+
+          if ( entry ) {
+            if ( params[ key ] ) {
+              splat_geo.setAttribute( entry.name, entry.attr );
+            } else {
+              splat_geo.deleteAttribute( entry.name );
+            }
+          }
+        });
+
+        splats = new gSplatMesh( splat_geo, { autoSort: true } );
+        splats.position.copy( pos );
+        splats.rotation.copy( rot );
+        splats.scale.copy( scl );
+        scene.add( splats );
+
+        mouse_wheel = true;
+      }
+
+      function handle_error( error ) {
+        if (!isMobile) {
+          document.getElementById('div_message').innerText = 'Check the console for any error messages';
+          document.getElementById('div_message').style.display = '';
+        } else {
+          document.getElementById('div_message').style.display = 'none';
+        }
+
+        console.timeEnd( 'Loading Time' );
+        console.log( 'Error loading model!' );
+        console.log( error );
+        mouse_wheel = true;
+        render_requested = false;
+        enable_disable( true );
+
+        init_running = false;
+
+        document.getElementById('btn_load').disabled = false;
+        document.getElementById('file_input').disabled = false;
+        disabled_changed();
+
+        document.getElementById('div_loading').style.display = 'none';
+        document.getElementById('div_error').style.display = 'block';
+      }
+
+      function render() {
+        if (splats) {
+          if (mouse_down || mouse_wheel || reset_rotation) {
+            // Reset splats rotational values
+            if (reset_rotation) {
+              splats.rotation.set( 0, 0, 0 );
+              reset_rotation = false;
+            }
+
+            controls.update();
+
+            renderer.render( scene, camera );
+          }
+        }
+
+        if (render_requested) requestAnimationFrame( render );
+      }
+
+      function reset_only() {
+        console.time( 'Loading Time' );
+
+        document.getElementById('div_loading').innerText = 'Reload';
+        document.getElementById('div_loading').style.display = 'block';
+
+        mouse_wheel = true;
+
+        init();
+      }
+
+      async function reset_all( reset = false ) {
+        // Reset linear gradient values
+        bgnd_linear_gradient = false;
+        document.getElementById('btn_bgnd_linear_gradient').disabled = false;
+        document.getElementById('btn_bgnd_linear_gradient').style.backgroundColor = 'transparent';
+
+        // Reset equi values
+        equi_enabled = false;
+        document.getElementById('btn_equi').style.backgroundColor = 'transparent';
+
+        if (scene) {
+          if (scene.environment) {
+            scene.environment.dispose();
+            scene.environment = null;
+          }
+
+          if (scene.background) {
+            scene.background.dispose();
+            scene.background = null;
+          }
+        }
+
+        if (gui_set) {
+          document.getElementById('gui_position').style.display = 'none';
+        }
+
+        gif_export = false;
+        reset_rotation = true;
+
+        // Reset the view
+        if (reset) {
+          controls.reset();
+          first_run = true;
+          fr_count = 0;
+          await render();
+        } else {
+          // Page (re)loading
+          if (scene) {
+            if (splats) await scene_cleanup();
+
+            while (scene.children.length > 0) {
+              scene.remove( scene.children[ 0 ] );
+            }
+
+            if (gui) gui.destroy();
+            if (right_gui) right_gui.destroy();
+
+            renderer.clear();
+            renderer.dispose();
+          }
+
+          document.getElementById('file_input').value = '';
+          document.getElementById('div_error').style.display = 'none';
+          document.getElementById('div_spinner').style.display = 'block';
+          document.getElementById('url_entry').value = '';
+          selected_url_file = '';
+          enable_disable( true );
+        }
+
+        disabled_changed();
+
+        mouse_wheel = true;
+      }
+
+      async function scene_cleanup() {
+        scene.remove( splats );
+
+        renderer.clear();
+
+        Object.values( sh_backup ).forEach( ( entry ) => {
+          if ( entry.attr && entry.attr.dispose ) entry.attr.dispose();
+        });
+
+        sh_backup = {};
+
+        if ( splat_geo ) {
+          splat_geo.dispose();
+          splat_geo = null;
+        }
+
+        splats.traverse( ( child ) => {
+          if (child.isMesh || child.isPoints || child.isObject3D) {
+            if (child.dispose) {
+              child.dispose();
+            } else {
+              if (child.material) {
+                if (child.material.uniforms) {
+                  Object.keys( child.material.uniforms ).forEach( ( key ) => {
+                    if (child.material.uniforms[ key ]?.value?.isTexture) {
+                      child.material.uniforms[ key ].value.dispose();
+                    }
+                  });
+                } else {
+                  let m = child.material;
+
+                  for (const prop in m) {
+                    if (m[ prop ]?.isTexture) m[ prop ].dispose();
+                  };
+                }
+
+                child.material.dispose();
+                child.material = null;
+              }
+
+              if (child.geometry) {
+                child.geometry.dispose();
+                child.geometry = null;
+              }
+            }
+          }
+        });
+
+        if (splats.geometry) {
+          splats.geometry.dispose();
+          splats.geometry = null;
+        }
+
+        if (!isMobile) renderer.info.reset();
+      }
+
+      function enable_disable( disable = false ) {
+        document.getElementById('quick_rotation').disabled = disable;
+        document.getElementById('btn_equi').disabled = disable;
+        document.getElementById('model_scale').disabled = disable;
+        document.getElementById('btn_bgnd_linear_gradient').disabled = disable;
+        document.getElementById('reset').disabled = disable;
+        disabled_changed();
+
+        mouse_wheel = true;
+      }
+    </script>
+
+    <script>
+      async function document_ready() {
+        isNewiPad = (/iPad/.test( navigator.platform ) && (/Mac OS X/i.test( navigator.userAgent ))) ||
+          (navigator.maxTouchPoints !== undefined && navigator.maxTouchPoints > 2 && /MacIntel/.test( navigator.platform ));
+
+        isMobile = !isNewiPad && ((/iPhone|iPad|iPod/.test( navigator.platform )) ||
+          (/Android|webOS|iPhone|iPad|iPod|BlackBerry|CriOS|IEMobile|Opera Mini/i.test( navigator.userAgent )));
+
+        $('#url_entry').keypress( function( event ) { if (event.key === 'Enter') $('#btn_load').click(); });
+        $('#model_scale').keypress( function( event ) { if (event.key === 'Enter') $(this).children(':selected').click(); });
+        $('#quick_rotation').keypress( function( event ) { if (event.key === 'Enter') $(this).children(':selected').click(); });
+
+        if (navigator.userAgent.indexOf('Chrome') > -1 || navigator.userAgent.indexOf('Safari') > -1 || isMobile) {
+          $('#model_scale').change( function() { $(this).children(':selected').click(); });
+          $('#quick_rotation').change( function() { $(this).children(':selected').click(); });
+        }
+
+        document.getElementById('model_scale').selectedIndex = 0;
+        document.getElementById('quick_rotation').selectedIndex = 0;
+      }
+
+      function disabled_changed() {
+        $('button').each( function() {
+          if (!this.disabled) {
+            $(this).hover(
+            function() { $(this)[ 0 ].style.border = 'solid 2px red'; },
+            function() { $(this)[ 0 ].style.border = 'solid 1px blue'; });
+          } else {
+            $(this).unbind('mouseenter mouseleave');
+          }
+
+          mouse_wheel = true;
+        });
+
+        $('select').each( function() {
+          if (!this.disabled) {
+            $(this).hover(
+            function() { $(this)[ 0 ].style.border = 'solid 2px red'; },
+            function() { $(this)[ 0 ].style.border = 'solid 1px blue'; });
+          } else {
+            $(this).unbind('mouseenter mouseleave');
+          }
+
+          mouse_wheel = true;
+        });
+      }
+
+      function equi_changed() {
+        if (equi_enabled) {
+          $('#btn_bgnd_linear_gradient').unbind('mouseenter mouseleave');
+        } else {
+          $('#btn_bgnd_linear_gradient').hover(
+          function() { $(this)[ 0 ].style.border = 'solid 2px red'; },
+          function() { $(this)[ 0 ].style.border = 'solid 1px blue'; });
+        }
+
+        mouse_wheel = true;
+      }
+    </script>
+  </body>
+</html>
