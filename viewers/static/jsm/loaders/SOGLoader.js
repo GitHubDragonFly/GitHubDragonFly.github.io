@@ -127,12 +127,27 @@ function unpackSOGQuaternionV3( r, g, b ) {
 
 }
 
+/**
+ * Quantizes a floating-point spherical harmonics coefficient into an unsigned byte (0-255).
+ *
+ * @private
+ * @param {Uint8Array} target - Destination byte array.
+ * @param {number} offset - Destination byte offset.
+ * @param {number} value - Floating-point SH coefficient.
+ */
 function writeSHByte( target, offset, value ) {
 
 	target[ offset ] = Math.max( 0, Math.min( 255, Math.round( value * 128.0 + 128.0 ) ) );
 
 }
 
+/**
+ * Checks whether an ArrayBuffer starts with the JSON `{` character (ignoring leading whitespace).
+ *
+ * @private
+ * @param {ArrayBuffer} buffer - The buffer to inspect.
+ * @return {boolean} True if the buffer appears to be a JSON object.
+ */
 function isJSONBuffer( buffer ) {
 
 	const bytes = new Uint8Array( buffer );
@@ -151,14 +166,40 @@ function isJSONBuffer( buffer ) {
 
 }
 
+/**
+ * A loader for PlayCanvas Spatially Ordered Gaussians (`.sog`) files.
+ * Supports both bundled `.sog` ZIP archives and unbundled `meta.json` manifests (v2 and v3).
+ *
+ * ```js
+ * const loader = new SOGLoader();
+ * const geometry = await loader.loadAsync( 'models/splat/example.sog' );
+ * ```
+ *
+ * @augments Loader
+ * @three_import import { SOGLoader } from 'three/addons/loaders/SOGLoader.js';
+ */
 class SOGLoader extends Loader {
 
+	/**
+	 * Constructs a new SOG loader.
+	 *
+	 * @param {LoadingManager} [manager] - The loading manager.
+	 */
 	constructor( manager ) {
 
 		super( manager );
 
 	}
 
+	/**
+	 * Starts loading from the given URL and passes the loaded Gaussian Splat
+	 * geometry to the `onLoad()` callback.
+	 *
+	 * @param {string} url - The path/URL of the `.sog` or `meta.json` file to be loaded.
+	 * @param {function(BufferGeometry)} onLoad - Executed when the loading process has been finished.
+	 * @param {onProgressCallback} onProgress - Executed while the loading is in progress.
+	 * @param {onErrorCallback} onError - Executed when errors occur.
+	 */
 	load( url, onLoad, onProgress, onError ) {
 
 		const scope = this;
@@ -191,6 +232,13 @@ class SOGLoader extends Loader {
 
 	}
 
+	/**
+	 * Parses the given `.sog` archive or `meta.json` buffer asynchronously.
+	 *
+	 * @param {ArrayBuffer} buffer - The raw `.sog` ZIP archive or `meta.json` file buffer.
+	 * @param {string} [resourcePath=''] - Base URL path used to resolve external WebP textures when parsing an unbundled `meta.json`.
+	 * @return {Promise<BufferGeometry>} A promise that resolves to the parsed Gaussian Splat `BufferGeometry`.
+	 */
 	async parse( buffer, resourcePath = '' ) {
 
 		let meta;
@@ -288,6 +336,7 @@ class SOGLoader extends Loader {
 			const i6 = i * 6;
 
 			// 1. Positions
+
 			const qx16 = ( meansU[ i4 + 0 ] << 8 ) | meansL[ i4 + 0 ];
 			const qy16 = ( meansU[ i4 + 1 ] << 8 ) | meansL[ i4 + 1 ];
 			const qz16 = ( meansU[ i4 + 2 ] << 8 ) | meansL[ i4 + 2 ];
@@ -355,6 +404,7 @@ class SOGLoader extends Loader {
 		}
 
 		// 4. Optional higher-order Spherical Harmonics
+
 		const sphericalHarmonics = {};
 
 		if ( meta.shN && meta.shN.count > 0 ) {

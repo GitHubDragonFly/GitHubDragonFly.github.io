@@ -9,6 +9,7 @@ const HALF_PI = Math.PI * 0.5;
  * Decodes a WebP Uint8Array into raw RGBA Uint8ClampedArray pixel data.
  * Uses OffscreenCanvas when available, falling back to an HTMLCanvasElement.
  *
+ * @private
  * @param {Uint8Array} webpBytes
  * @return {Promise<Uint8ClampedArray>}
  */
@@ -119,6 +120,7 @@ function unpackSOGQuaternionV3( r, g, b ) {
 /**
  * Packs three float SH coefficients into the 24-bit Uint32 format expected by transcodeToSplatBuffer.
  *
+ * @private
  * @param {number} r
  * @param {number} g
  * @param {number} b
@@ -137,6 +139,7 @@ function packSH24( r, g, b ) {
 /**
  * Checks whether a buffer starts with the JSON `{` character (ignoring leading whitespace).
  *
+ * @private
  * @param {ArrayBuffer} buffer
  * @return {boolean}
  */
@@ -159,10 +162,25 @@ function isJSONBuffer( buffer ) {
 }
 
 /**
- * A loader for PlayCanvas Spatially Ordered Gaussians `.sog` files.
- * Supports both single-file `.sog` ZIP bundles and unbundled `meta.json` manifests.
+ * Structured Gaussian Splat data payload returned by {@link SOGLoader#parse}.
  *
- * Custom WebGL2 version for use with gsplat/pmndrs splat loaders via custom splatTranscoder.
+ * @typedef {Object} SOGSplatData
+ * @property {number} count - Total number of Gaussian splats.
+ * @property {Float32Array} positions - Flat XYZ center coordinates (`count * 3`).
+ * @property {Float32Array} scales - Flat linear XYZ scales (`count * 3`).
+ * @property {Float32Array} rotations - Flat XYZW quaternion rotations (`count * 4`).
+ * @property {Uint8ClampedArray} colors - Flat RGBA colors (`count * 4`).
+ * @property {Object} sphericalHarmonics - Packed higher-order spherical harmonics bands.
+ * @property {?Uint32Array} sphericalHarmonics.sh1 - Band 1 packed SH coefficients, or `null`.
+ * @property {?Uint32Array} sphericalHarmonics.sh2 - Band 2 packed SH coefficients, or `null`.
+ * @property {?Uint32Array} sphericalHarmonics.sh3 - Band 3 packed SH coefficients, or `null`.
+ */
+
+/**
+ * A loader for PlayCanvas Spatially Ordered Gaussians (`.sog`) files.
+ * Supports both single-file `.sog` ZIP bundles and unbundled `meta.json` manifests (v2 and v3).
+ *
+ * Custom WebGL2 version for use with gsplat/pmndrs splat loaders via custom `splatTranscoder`.
  *
  * ```js
  * const loader = new SOGLoader();
@@ -286,9 +304,9 @@ class SOGLoader extends Loader {
 		// 1. Fetch & decode core WebP textures in parallel
 
 		const [ meansLFile, meansUFile ] = meta.means.files;
-		const [ quatsFile ] = meta.quats.files;
 		const [ scalesFile ] = meta.scales.files;
 		const [ sh0File ] = meta.sh0.files;
+		const hasQuatsFile = meta.quats && meta.quats.files && meta.quats.files.length > 0;
 
 		const [
 			meansLBytes,
@@ -299,7 +317,7 @@ class SOGLoader extends Loader {
 		] = await Promise.all( [
 			resolveTextureBytes( meansLFile ),
 			resolveTextureBytes( meansUFile ),
-			resolveTextureBytes( quatsFile ),
+			hasQuatsFile ? resolveTextureBytes( meta.quats.files[ 0 ] ) : Promise.resolve( null ),
 			resolveTextureBytes( scalesFile ),
 			resolveTextureBytes( sh0File )
 		] );
