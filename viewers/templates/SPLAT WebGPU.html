@@ -514,6 +514,149 @@
         mouse_wheel = true;
       }
 
+      function ensureUncompressedPly( buffer ) {
+        const bytes = new Uint8Array( buffer );
+        const headerProbe = new TextDecoder().decode( bytes.subarray( 0, 4096 ) );
+
+        const match = headerProbe.match( /end_header\r?\n/ );
+        if ( !match ) return new Blob( [ buffer ], { type: 'application/octet-stream' } );
+
+        const endIdx = match.index + match[ 0 ].length;
+        const header = headerProbe.slice( 0, match.index );
+
+        if ( !header.includes( 'element chunk' ) || !header.includes( 'packed_position' ) ) {
+          return new Blob( [ buffer ], { type: 'application/octet-stream' } );
+        }
+
+        const chunkCount = parseInt( header.match( /element chunk (\d+)/ )[ 1 ], 10 );
+        const vertexCount = parseInt( header.match( /element vertex (\d+)/ )[ 1 ], 10 );
+        const hasColorBounds = header.includes( 'property float min_r' );
+        const chunkFloats = hasColorBounds ? 18 : 12;
+
+        // Detect optional spherical harmonics (element sh)
+        const shMatch = header.match( /element sh (\d+)/ );
+        const shCount = shMatch ? parseInt( shMatch[ 1 ], 10 ) : 0;
+        const shProps = ( header.match( /property uchar f_rest_\d+/g ) || [] ).length;
+
+        const headerByteLength = new TextEncoder().encode( headerProbe.slice( 0, endIdx ) ).length;
+        const payloadBuffer = buffer.slice( headerByteLength );
+
+        const chunks = new Float32Array( payloadBuffer, 0, chunkCount * chunkFloats );
+        const packedOffset = chunkCount * chunkFloats * 4;
+        const packed = new Uint32Array( payloadBuffer, packedOffset, vertexCount * 4 );
+
+        // SH data immediately follows packed vertex data (1 byte per coefficient)
+        const shOffset = packedOffset + vertexCount * 16;
+        const shData = shProps > 0 ? new Uint8Array( payloadBuffer, shOffset, shCount * shProps ) : null;
+
+        // Build standard uncompressed PLY header
+        const headerLines = [
+          'ply',
+          'format binary_little_endian 1.0',
+          `element vertex ${vertexCount}`,
+          'property float x',
+          'property float y',
+          'property float z',
+          'property float f_dc_0',
+          'property float f_dc_1',
+          'property float f_dc_2',
+          'property float opacity',
+          'property float scale_0',
+          'property float scale_1',
+          'property float scale_2',
+          'property float rot_0',
+          'property float rot_1',
+          'property float rot_2',
+          'property float rot_3'
+        ];
+
+        for ( let j = 0; j < shProps; j++ ) {
+          headerLines.push( `property float f_rest_${j}` );
+        }
+
+        headerLines.push( 'end_header\n' );
+
+        let outHeader = headerLines.join( '\n' );
+
+        // Pad header so outHeaderBytes.byteLength % 4 === 0
+        const encoder = new TextEncoder();
+        let outHeaderBytes = encoder.encode( outHeader );
+        const pad = ( 4 - ( outHeaderBytes.byteLength % 4 ) ) % 4;
+
+        if ( pad > 0 ) {
+          const commentPad = 'comment ' + ' '.repeat( ( pad + 3 ) % 4 ) + '\n';
+          outHeader = outHeader.replace( 'end_header\n', commentPad + 'end_header\n' );
+          outHeaderBytes = encoder.encode( outHeader );
+        }
+
+        const floatsPerVertex = 14 + shProps;
+        const outBuffer = new ArrayBuffer( outHeaderBytes.byteLength + vertexCount * floatsPerVertex * 4 );
+        new Uint8Array( outBuffer ).set( outHeaderBytes );
+        const out = new Float32Array( outBuffer, outHeaderBytes.byteLength );
+
+        const SH_C0 = 0.28209479177387814;
+        const SQRT2 = Math.SQRT2;
+        const lerp = ( a, b, t ) => a + ( b - a ) * t;
+
+        for ( let i = 0; i < vertexCount; i++ ) {
+          const c = ( i >> 8 ) * chunkFloats;
+          const p = i * 4;
+          const o = i * floatsPerVertex;
+
+          const pPos = packed[ p ];
+          const pRot = packed[ p + 1 ];
+          const pScale = packed[ p + 2 ];
+          const pCol = packed[ p + 3 ];
+
+          out[ o + 0 ] = lerp( chunks[ c + 0 ], chunks[ c + 3 ], ( ( pPos >>> 21 ) & 0x7ff ) / 2047.0 );
+          out[ o + 1 ] = lerp( chunks[ c + 1 ], chunks[ c + 4 ], ( ( pPos >>> 11 ) & 0x3ff ) / 1023.0 );
+          out[ o + 2 ] = lerp( chunks[ c + 2 ], chunks[ c + 5 ], ( pPos & 0x7ff ) / 2047.0 );
+
+          let r = ( ( pCol >>> 24 ) & 0xff ) / 255.0;
+          let g = ( ( pCol >>> 16 ) & 0xff ) / 255.0;
+          let b = ( ( pCol >>> 8 ) & 0xff ) / 255.0;
+          const a = ( pCol & 0xff ) / 255.0;
+
+          if ( hasColorBounds ) {
+            r = lerp( chunks[ c + 12 ], chunks[ c + 15 ], r );
+            g = lerp( chunks[ c + 13 ], chunks[ c + 16 ], g );
+            b = lerp( chunks[ c + 14 ], chunks[ c + 17 ], b );
+          }
+
+          out[ o + 3 ] = ( r - 0.5 ) / SH_C0;
+          out[ o + 4 ] = ( g - 0.5 ) / SH_C0;
+          out[ o + 5 ] = ( b - 0.5 ) / SH_C0;
+          const clampedA = Math.min( Math.max( a, 1e-6 ), 1 - 1e-6 );
+          out[ o + 6 ] = -Math.log( 1 / clampedA - 1 );
+
+          out[ o + 7 ] = lerp( chunks[ c + 6 ], chunks[ c + 9 ], ( ( pScale >>> 21 ) & 0x7ff ) / 2047.0 );
+          out[ o + 8 ] = lerp( chunks[ c + 7 ], chunks[ c + 10 ], ( ( pScale >>> 11 ) & 0x3ff ) / 1023.0 );
+          out[ o + 9 ] = lerp( chunks[ c + 8 ], chunks[ c + 11 ], ( pScale & 0x7ff ) / 2047.0 );
+
+          const which = pRot >>> 30;
+          const q0 = ( ( ( pRot >>> 20 ) & 0x3ff ) / 1023 - 0.5 ) * SQRT2;
+          const q1 = ( ( ( pRot >>> 10 ) & 0x3ff ) / 1023 - 0.5 ) * SQRT2;
+          const q2 = ( ( pRot & 0x3ff ) / 1023 - 0.5 ) * SQRT2;
+          const qLargest = Math.sqrt( Math.max( 0, 1 - ( q0 * q0 + q1 * q1 + q2 * q2 ) ) );
+
+          if ( which === 0 ) { out[ o + 10 ] = qLargest; out[ o + 11 ] = q0; out[ o + 12 ] = q1; out[ o + 13 ] = q2; }
+          else if ( which === 1 ) { out[ o + 10 ] = q0; out[ o + 11 ] = qLargest; out[ o + 12 ] = q1; out[ o + 13 ] = q2; }
+          else if ( which === 2 ) { out[ o + 10 ] = q0; out[ o + 11 ] = q1; out[ o + 12 ] = qLargest; out[ o + 13 ] = q2; }
+          else { out[ o + 10 ] = q0; out[ o + 11 ] = q1; out[ o + 12 ] = q2; out[ o + 13 ] = qLargest; }
+
+          // Unpack SH coefficients (quantized uint8 -> [-1, 1] float)
+          if ( shData ) {
+            const s = i * shProps;
+
+            for ( let j = 0; j < shProps; j++ ) {
+              out[ o + 14 + j ] = ( shData[ s + j ] / 255.0 - 0.5 ) * 2.0;
+            }
+          }
+        }
+
+        return new Blob( [ outBuffer ], { type: 'application/octet-stream' } );
+      }
+
       async function init() {
         if (!url_loading && document.getElementById('file_input').files.length === 0) return;
 
@@ -595,7 +738,9 @@
             selected_local_file = fi.files[ 0 ];
             loader = sog_loader;
           } else if (fn_uc.endsWith('.PLY')) {
-            selected_local_file = fi.files[ 0 ];
+            const buffer = await fi.files[ 0 ].arrayBuffer();
+            const blob = await ensureUncompressedPly( buffer );
+            selected_local_file = blob;
             loader = ply_loader;
           }
 
@@ -706,6 +851,8 @@
             selected_url_file = ( selected_url_file.replace('github.com', 'raw.githubusercontent.com') ).replace('blob/', '');
           }
 
+          let url_to_load = selected_url_file, blob;
+
           let fn_uc = selected_url_file.toUpperCase();
 
           if (fn_uc.endsWith('.KSPLAT')) {
@@ -719,6 +866,10 @@
           } else if (fn_uc.endsWith('.SOG') || fn_uc.endsWith('META.JSON')) {
             loader = sog_loader;
           } else if (fn_uc.endsWith('.PLY')) {
+            const res = await fetch( selected_url_file );
+            const buff = await res.arrayBuffer();
+            blob = await ensureUncompressedPly( buff );
+            url_to_load = URL.createObjectURL( blob );
             loader = ply_loader;
           }
 
@@ -727,7 +878,7 @@
             return;
           }
 
-          await loader.loadAsync( selected_url_file,
+          await loader.loadAsync( url_to_load,
           function( xhr ) {
             if ( xhr.lengthComputable ) {
               const pct = Math.round( ( xhr.loaded / xhr.total ) * 100 );
@@ -737,6 +888,8 @@
           function( error ) {
             handle_error( error );
           }).then( splat_geometry => {
+            if (blob) URL.revokeObjectURL( blob );
+
             setup_splat_sh( splat_geometry );
             splats = new gSplatMesh( splat_geometry, { autoSort: true } );
             scene.add( splats );
