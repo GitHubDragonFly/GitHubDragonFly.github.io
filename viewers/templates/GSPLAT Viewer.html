@@ -287,11 +287,117 @@
         render();
       }
 
+      async function exportCleanPly( minAlpha = 0.01 ) {
+        // 1. Get gsplat.js's exact native PLY ArrayBuffer directly from the scene
+        const rawBuffer = await scene.getMergedSceneDataBuffer( 'ply' );
+        const rawBytes = new Uint8Array( rawBuffer );
+
+        // 2. Locate end of header
+        const headerProbe = new TextDecoder().decode( rawBytes.subarray( 0, 4096 ) );
+        const match = headerProbe.match( /end_header\r?\n/ );
+        if ( !match ) throw new Error( 'Invalid PLY header' );
+
+        const headerEnd = match.index + match[ 0 ].length;
+        const oldHeader = headerProbe.slice( 0, headerEnd );
+
+        const vertexCount = parseInt( oldHeader.match( /element vertex (\d+)/ )[ 1 ], 10 );
+
+        // 3. Map exact indices of all properties that are NOT f_rest_*
+        const propLines = oldHeader
+          .split( /\r?\n/ )
+          .filter( line => line.startsWith( 'property ' ) );
+
+        const keepIndices = [];
+        let opacityPropIdx = -1;
+
+        propLines.forEach( ( line, idx ) => {
+          if ( line === 'property float opacity' ) {
+            opacityPropIdx = idx;
+          }
+
+          if ( !line.startsWith( 'property float f_rest_' ) ) {
+            keepIndices.push( idx );
+          }
+        } );
+
+        const oldPropsCount = propLines.length;
+        const newPropsCount = keepIndices.length;
+
+        // Convert alpha cutoff (0..1) into PLY inverse-sigmoid logit space once
+        const useOpacityFilter = minAlpha > 0 && opacityPropIdx !== -1;
+        const clampedMin = Math.min( Math.max( minAlpha, 1e-6 ), 1.0 - 1e-6 );
+        const minLogit = -Math.log( 1.0 / clampedMin - 1.0 );
+
+        // 4. Filter and copy kept splats into a temporary float buffer
+        const srcFloats = new Float32Array( rawBuffer.slice( headerEnd ) );
+        const tempDstFloats = new Float32Array( vertexCount * newPropsCount );
+
+        let keptCount = 0;
+
+        for ( let i = 0; i < vertexCount; i ++ ) {
+          const srcOffset = i * oldPropsCount;
+
+          if ( useOpacityFilter && srcFloats[ srcOffset + opacityPropIdx ] < minLogit ) {
+            continue;
+          }
+
+          const dstOffset = keptCount * newPropsCount;
+
+          for ( let j = 0; j < newPropsCount; j ++ ) {
+            tempDstFloats[ dstOffset + j ] = srcFloats[ srcOffset + keepIndices[ j ] ];
+          }
+
+          keptCount ++;
+        }
+
+        // 5. Build clean header with updated vertexCount and no f_rest_* lines
+        let cleanHeader = oldHeader
+          .split( /\r?\n/ )
+          .filter( line => line !== '' && !line.startsWith( 'property float f_rest_' ) )
+          .map( line => line.startsWith( 'element vertex ' ) ? `element vertex ${keptCount}` : line )
+          .join( '\n' ) + '\n';
+
+        // Ensure 4-byte alignment for Float32Array views
+        const encoder = new TextEncoder();
+        let cleanHeaderBytes = encoder.encode( cleanHeader );
+        const pad = ( 4 - ( cleanHeaderBytes.byteLength % 4 ) ) % 4;
+
+        if ( pad > 0 ) {
+          const commentPad = 'comment ' + ' '.repeat( ( pad + 3 ) % 4 ) + '\n';
+          cleanHeader = cleanHeader.replace( 'end_header\n', commentPad + 'end_header\n' );
+          cleanHeaderBytes = encoder.encode( cleanHeader );
+        }
+
+        // 6. Assemble final tightly-trimmed ArrayBuffer
+        const payloadByteLength = keptCount * newPropsCount * 4;
+        const outBuffer = new ArrayBuffer( cleanHeaderBytes.byteLength + payloadByteLength );
+        new Uint8Array( outBuffer ).set( cleanHeaderBytes );
+        new Float32Array( outBuffer, cleanHeaderBytes.byteLength ).set(
+          tempDstFloats.subarray( 0, keptCount * newPropsCount )
+        );
+
+        console.log( `Clean PLY export: kept ${keptCount.toLocaleString()} / ${vertexCount.toLocaleString()} splats (minAlpha=${minAlpha})` );
+
+        // 7. Trigger download
+        const blob = new Blob( [ outBuffer ], { type: 'application/octet-stream' } );
+        const link = document.createElement( 'a' );
+        link.href = URL.createObjectURL( blob );
+        link.download = filename + '.ply';
+        link.click();
+        URL.revokeObjectURL( link.href );
+      }
+
       async function export_model( ext = 'ply' ) {
         if (scene) {
           await start_export();
           await yieldToMainThread();
-          await scene.saveToFile( filename + '.' + ext, ext );
+
+          if ( ext === 'ply' ) {
+            await exportCleanPly();
+          } else {
+            await scene.saveToFile( filename + '.splat', ext );
+          }
+
           finish_export();
         }
       }
@@ -686,6 +792,7 @@
           });
         } else {
           await loader.LoadAsync( URL.createObjectURL( selected_local_file ), scene, () => {} );
+          URL.revokeObjectURL( selected_local_file );
         }
 
         finish_loading();
@@ -782,7 +889,7 @@
             });
           } else {
             await loader.LoadAsync( url_to_load, scene, () => {} );
-            if (blob) URL.revokeObjectURL( blob );
+            if (blob) URL.revokeObjectURL( url_to_load );
             finish_loading();
           }
         }
